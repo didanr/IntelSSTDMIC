@@ -104,7 +104,9 @@ protected:
     void releaseBuffers();
     bool prepareIpcStream(uint32_t idx, uint32_t tag);
     bool loaderStream(uint32_t idx, uint32_t tag, size_t bytes);
-    void releaseLoaderStream(uint32_t idx);
+    bool releaseLoaderStream(uint32_t idx);
+    bool ensureLoaderBuffers(size_t fwBytes);
+    void releaseLoaderBuffers();
     bool corePowerUp();
     bool coreRun();
     void corePowerDownInternal();
@@ -178,7 +180,13 @@ protected:
     bool triggered {false};
     char errorText[128] {};
 
-    DmaBuffer clBuf, bdlBuf, ringBuf, ptBuf, capBdl;
+    // Power events may invalidate dspBootState while a boot still owns the loader.
+    enum : uint32_t { kLoaderIdle = 0, kLoaderBusy = 1u, kLoaderClosed = 2u };
+    uint32_t loaderState {kLoaderIdle};
+    bool loaderBlocked {false};
+    uint32_t loaderAllocations {0}, loaderReuses {0};
+    DmaBuffer clBuf, bdlBuf;
+    DmaBuffer ringBuf, ptBuf, capBdl;
 
     bool dspInit {false};
     uint64_t dspQ {0}, dspTime {0};

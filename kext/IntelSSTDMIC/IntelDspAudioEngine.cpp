@@ -121,9 +121,12 @@ bool IntelDspAudioEngine::initialize(const DspEngineContext &ctx) {
 }
 
 void IntelDspAudioEngine::shutdown() {
-    // A start hook or firmware boot may be in progress on another thread; let it finish first.
-    for (uint32_t i = 0; i < 3000 && (sessionState == 1 || dspBootState == 1); i++) IOSleep(1);
+    // Refuse new boots before draining the owner. A ROM poll can outlast the session wait.
+    __atomic_fetch_or(&loaderState, kLoaderClosed, __ATOMIC_ACQ_REL);
+    while (__atomic_load_n(&loaderState, __ATOMIC_ACQUIRE) & kLoaderBusy) IOSleep(1);
+    for (uint32_t i = 0; i < 3000 && sessionState == 1; i++) IOSleep(1);
     powerDownSession("shutdown");
+    if (!loaderBlocked) releaseLoaderBuffers();
     releaseBuffers();
     releaseEngineCache();
     host = nullptr;
@@ -884,15 +887,24 @@ bool IntelDspAudioEngine::initializeDsp() {
     }
     rearmStaleState();
 
-    // Single flight: only one firmware boot may run at a time. Callers that lose the race wait
-    // for the owner instead of touching the loader stream / core registers themselves.
-    if (!__sync_bool_compare_and_swap(&dspBootState, 0u, 1u)) {
-        for (uint32_t i = 0; i < 3000 && dspBootState == 1; i++) IOSleep(1);
-        return isAlive();
+    // Keep loader ownership independent of PM's ready/idle transitions.
+    if (!__sync_bool_compare_and_swap(&loaderState, kLoaderIdle, kLoaderBusy)) {
+        for (uint32_t i = 0; i < 3000; i++) {
+            uint32_t state = __atomic_load_n(&loaderState, __ATOMIC_ACQUIRE);
+            if (state & kLoaderClosed) return false;
+            if (state == kLoaderIdle) return isAlive();
+            IOSleep(1);
+        }
+        return false;
+    }
+    if (loaderBlocked || !__sync_bool_compare_and_swap(&dspBootState, 0u, 1u)) {
+        bool alive = !loaderBlocked && isAlive();
+        __atomic_fetch_and(&loaderState, ~kLoaderBusy, __ATOMIC_RELEASE);
+        return alive;
     }
 
     bool ok = false;
-    for (uint32_t attempt = 0; attempt < 2 && !ok; attempt++) {
+    for (uint32_t attempt = 0; attempt < 2 && !ok && !loaderBlocked; attempt++) {
         if (attempt) IOSleep(10);
         if (!host->holdPower()) {
             log("DSP init: controller power unavailable");
@@ -912,6 +924,7 @@ bool IntelDspAudioEngine::initializeDsp() {
         log("DSP initialized, core stays powered for the engine lifetime");
         if (host) host->stateChanged();
     }
+    __atomic_fetch_and(&loaderState, ~kLoaderBusy, __ATOMIC_RELEASE);
     return ok;
 }
 
@@ -1092,16 +1105,17 @@ bool IntelDspAudioEngine::bootFirmware() {
         return fail("no spare output stream", idx);
     }
 
-    if (!clBuf.alloc(device(), fwBytes) || !bdlBuf.alloc(device(), 4096)) {
+    if (!ensureLoaderBuffers(fwBytes)) {
         restoreBootEnv();
-        return fail("DMA alloc");
+        return false;
     }
     memcpy(clBuf.virt, fw + skip, fwBytes);
 
+    bool programmed = loaderStream(idx, tag, fwBytes);
     bool ok = false;
     uint32_t v = 0;
     do {
-        if (!loaderStream(idx, tag, fwBytes)) break;
+        if (!programmed) break;
         if (!corePowerUp()) break;
         dw32(DSP::HIPCIDR, DSP::IPC_BUSY | ROM_IPC_CONTROL | ROM_IPC_PURGE_FW | ((tag - 1) << 9));
         if (!coreRun()) break;
@@ -1132,9 +1146,12 @@ bool IntelDspAudioEngine::bootFirmware() {
         ok = true;
     } while (false);
 
-    releaseLoaderStream(idx);
-    clBuf.release();
-    bdlBuf.release();
+    // Never refill or unmap memory the controller could still be reading.
+    if (!releaseLoaderStream(idx)) {
+        // An initial reset failure occurs before the controller sees our BDL.
+        loaderBlocked = programmed;
+        ok = false;
+    }
     if (ok) {
         bootDone = true;
         snprintf(errorText, sizeof(errorText), "OK FW_READY");
@@ -1143,6 +1160,32 @@ bool IntelDspAudioEngine::bootFirmware() {
         restoreBootEnv();
     }
     return ok;
+}
+
+// The engine stays attached to one controller across DSP power cycles. Keep
+// the prepared pair, but copy the image and rebuild/sync both BDLEs on every boot.
+bool IntelDspAudioEngine::ensureLoaderBuffers(size_t fwBytes) {
+    constexpr size_t bdlBytes = 4096;
+    if (clBuf.mem && bdlBuf.mem && clBuf.size >= fwBytes && bdlBuf.size >= bdlBytes) {
+        ++loaderReuses;
+    } else {
+        releaseLoaderBuffers();
+        if (!clBuf.alloc(device(), fwBytes))
+            return fail("firmware DMA allocation/map", (uint32_t)fwBytes);
+        if (!bdlBuf.alloc(device(), bdlBytes)) {
+            releaseLoaderBuffers();
+            return fail("loader BDL allocation/map", (uint32_t)bdlBytes);
+        }
+        ++loaderAllocations;
+    }
+    log("loader DMA: allocations %u, reuses %u, bytes %u", loaderAllocations, loaderReuses,
+        (uint32_t)(clBuf.size + bdlBuf.size));
+    return true;
+}
+
+void IntelDspAudioEngine::releaseLoaderBuffers() {
+    bdlBuf.release();
+    clBuf.release();
 }
 
 bool IntelDspAudioEngine::ensureBuffers() {
@@ -1254,16 +1297,17 @@ bool IntelDspAudioEngine::loaderStream(uint32_t idx, uint32_t tag, size_t fwByte
     return true;
 }
 
-void IntelDspAudioEngine::releaseLoaderStream(uint32_t idx) {
+bool IntelDspAudioEngine::releaseLoaderStream(uint32_t idx) {
     uint32_t sd = sdOffset(idx);
     if (spbCapOffset) {
         w32(spbCapOffset + SPB_SPIB_BASE + SPB_SPIB_STRIDE * idx, 0);
         w32(spbCapOffset + SPB_SPBFCCTL, r32(spbCapOffset + SPB_SPBFCCTL) & ~(1u << idx));
     }
-    streamStopReset(sd);
+    if (!streamStopReset(sd)) return fail("loader stop/reset", r32(sd));
     w32(sd + HDA::SD_BDPL, 0); w32(sd + HDA::SD_BDPU, 0);
     w32(sd, r32(sd) & ~SD_TAG_MASK);
     w32(ppOffset() + HDA::PP_PPCTL, r32(ppOffset() + HDA::PP_PPCTL) & ~(1u << idx));
+    return true;
 }
 
 bool IntelDspAudioEngine::corePowerUp() {
